@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "readwise-to-marginnote"
+version = "0.1.0"
+description = "Send Reader PDFs and EPUBs to MarginNote 5 and copy back new text highlights on macOS"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+rwmn = "rwmn.__main__:main"
+
+[tool.setuptools]
+packages = ["rwmn"]

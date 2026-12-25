@@ -1,0 +1,268 @@
+"""Append-only document registration and highlight delivery."""
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import zipfile
+from collections import Counter
+from pathlib import Path
+
+from .api import Problem, RemoteError, download, identifier, objects
+from .matching import PassageIndex
+
+
+def database(home):
+    db = sqlite3.connect(home / "sync.sqlite3")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS docs(
+            reader TEXT PRIMARY KEY, filename TEXT NOT NULL UNIQUE,
+            book TEXT UNIQUE, opened INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS highlights(
+            reader TEXT REFERENCES docs(reader), note TEXT, stage TEXT NOT NULL,
+            remote TEXT, payload TEXT, PRIMARY KEY(reader, note)
+        );
+    """)
+    return db
+
+
+def valid_file(path, kind):
+    if kind == "pdf":
+        with path.open("rb") as stream:
+            if b"%PDF-" not in stream.read(1024):
+                return False
+            stream.seek(max(0, path.stat().st_size - 2048))
+            return b"%%EOF" in stream.read()
+    try:
+        with zipfile.ZipFile(path) as archive:
+            with archive.open("mimetype") as stream:
+                return (stream.read(64).strip() == b"application/epub+zip"
+                        and "META-INF/container.xml" in archive.namelist())
+    except (zipfile.BadZipFile, KeyError, RuntimeError):
+        return False
+
+
+def open_document(path):
+    if sys.platform != "darwin":
+        raise Problem("Opening a document requires macOS")
+    subprocess.run(["/usr/bin/open", "-a", "MarginNote 5", str(path)], check=True)
+
+
+def register(db, mn, reader_id, book):
+    identifier(book)
+    row = db.execute("SELECT book FROM docs WHERE reader=?", (reader_id,)).fetchone()
+    if row is None or row["book"] not in (None, book):
+        raise Problem("Only a pending import can be linked")
+    mn.excerpts(book)  # Verify the book is reachable before enabling background sync.
+    with db:
+        try:
+            db.execute("UPDATE docs SET book=? WHERE reader=?", (book, reader_id))
+        except sqlite3.IntegrityError:
+            raise Problem("This MarginNote book is already linked") from None
+
+
+def auto_link(db, mn, doc):
+    stem = Path(doc["filename"]).stem
+    hits = mn.search(doc["reader"])
+    matches = {identifier(hit.get("bookmd5")) for hit in hits
+               if hit.get("title") in (stem, doc["filename"])}
+    if len(matches) == 1:
+        register(db, mn, doc["reader"], matches.pop())
+        return True
+    return False
+
+
+def import_one(db, folder, reader, mn, rid, reopen=False):
+    rid = identifier(rid)
+    doc = db.execute("SELECT * FROM docs WHERE reader=?", (rid,)).fetchone()
+    if doc and doc["book"]:
+        return "already linked"
+    if not doc:
+        item = reader.get(rid, withRawSourceUrl="true")
+        kind = item.get("category")
+        if kind not in {"pdf", "epub"}:
+            raise Problem("Only PDFs and EPUBs can be imported")
+        title = re.sub(r"[^\w .-]", "_", item.get("title") or "Reader")[:55].strip(". ")
+        while len(title.encode()) > 80:
+            title = title[:-1]
+        filename = f"{title or 'Reader'} - {rid}.{kind}"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = folder / filename
+        if path.exists():
+            raise Problem("Untracked local file already exists")
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
+            tmp = Path(stream.name)
+        try:
+            with tmp.open("wb") as stream:
+                download(item.get("raw_source_url"), stream)
+            if not valid_file(tmp, kind):
+                raise Problem("Invalid or incomplete document")
+            os.replace(tmp, path)
+            with db:
+                db.execute("INSERT INTO docs(reader,filename) VALUES(?,?)", (rid, filename))
+        finally:
+            tmp.unlink(missing_ok=True)
+        doc = db.execute("SELECT * FROM docs WHERE reader=?", (rid,)).fetchone()
+    if not doc["opened"] or reopen:
+        open_document(folder / doc["filename"])
+        with db:
+            db.execute("UPDATE docs SET opened=1 WHERE reader=?", (rid,))
+    if auto_link(db, mn, doc):
+        return "linked"
+    return "pending confirmation or indexing (retry import, or use search and link)"
+
+
+def fields_for(card):
+    comments = [item["text"].strip() for item in objects(card, "comments")
+                if isinstance(item.get("text"), str) and item["text"].strip()
+                and item.get("type") not in {"practice", "image", "ink", "handwriting"}]
+    hashtags = card.get("hashtags")
+    if not isinstance(hashtags, list) or not all(isinstance(tag, str) for tag in hashtags):
+        raise Problem("Missing MarginNote hashtags")
+    tags = list(dict.fromkeys(tag.strip().lstrip("#") for tag in hashtags))
+    fields = {}
+    if comments:
+        fields["notes"] = "\n\n".join(comments)
+    if any(tags):
+        fields["tags"] = list(filter(None, tags))
+    return fields
+
+
+def binary_only(card):
+    media = any(p.get("excerpt") or p.get("kind") == "excerpt_image"
+                for p in card.get("parts", []))
+    return media and not any(t.get("excerpt") and t.get("text") for t in card.get("texts", []))
+
+
+class Sync:
+    def __init__(self, db, reader, mn, dry=False):
+        self.db, self.reader, self.mn, self.dry = db, reader, mn, dry
+        self.counts = Counter()
+
+    def record(self, key, stage, remote=None, payload=None):
+        with self.db:
+            self.db.execute("""INSERT OR REPLACE INTO highlights
+                (reader,note,stage,remote,payload) VALUES(?,?,?,?,?)""",
+                            (*key, stage, remote, payload))
+
+    def metadata(self, key, remote, fields):
+        # A previous PATCH might have succeeded before a timeout. Never
+        # overwrite annotations or tags added meanwhile in Reader.
+        current = self.reader.get(remote)
+        if current.get("category") != "highlight" or current.get("parent_id") != key[0]:
+            raise Problem("Reader highlight identity mismatch")
+        if "notes" not in current or "tags" not in current:
+            raise Problem("Cannot check existing metadata")
+        if current["notes"] or current["tags"]:
+            self.record(key, "protected", remote)
+            self.counts["protected"] += 1
+            return
+        self.reader.annotate(remote, fields)
+        self.record(key, "synced", remote)
+        self.counts["synced"] += 1
+
+    def send(self, key, passage, fields):
+        if self.dry:
+            self.counts["would_submit"] += 1
+            return
+        try:
+            created, remote = self.reader.create(key[0], passage)
+        except RemoteError as exc:
+            if exc.code != 400:
+                raise
+            self.record(key, "rejected")
+            self.counts["rejected"] += 1
+            return
+        if not created:
+            self.record(key, "existing", remote)
+            self.counts["existing"] += 1
+        elif fields:
+            self.record(key, "metadata", remote, json.dumps(fields))
+            self.metadata(key, remote, fields)
+        else:
+            self.record(key, "synced", remote)
+            self.counts["synced"] += 1
+
+    def document(self, doc, retry):
+        rid = doc["reader"]
+        known = {row["note"]: row for row in self.db.execute(
+            "SELECT * FROM highlights WHERE reader=?", (rid,))}
+        for row in known.values():
+            if row["stage"] == "metadata":
+                if self.dry:
+                    self.counts["metadata_pending"] += 1
+                else:
+                    self.metadata((rid, row["note"]), row["remote"], json.loads(row["payload"]))
+        excerpts, truncated = self.mn.excerpts(doc["book"])
+        if truncated:
+            self.counts["truncated"] += 1
+        fresh = {}
+        for item in excerpts:
+            if not isinstance(item.get("text"), str) or not item["text"].strip():
+                continue
+            note = identifier(item.get("noteid"))
+            if note in known and not (retry and known[note]["stage"] in ("unmatched", "rejected")):
+                continue
+            fresh[note] = (identifier(item.get("cardNoteId") or note), item["text"])
+        if not fresh:
+            return
+        cards = {c["noteid"]: c for c in self.mn.cards(cid for cid, _ in fresh.values())}
+        parent = self.reader.get(rid, withHtmlContent="true")
+        if parent.get("category") != Path(doc["filename"]).suffix[1:]:
+            raise Problem("Reader format changed")
+        html = parent.get("html_content")
+        if not isinstance(html, str) or not html.strip():
+            raise Problem("Reader text unavailable. No highlights sent")
+        index = PassageIndex(html)
+        for note, (cid, text) in fresh.items():
+            key = (rid, note)
+            if cid not in cards:
+                self.counts["card_unavailable"] += 1
+                continue
+            card = cards[cid]
+            if binary_only(card):
+                self.counts["skipped_media"] += 1
+                continue
+            passage = index.match(text)
+            if passage is None:
+                if not self.dry:
+                    self.record(key, "unmatched")
+                self.counts["unmatched"] += 1
+                continue
+            self.send(key, passage, fields_for(card))
+
+    def run(self, retry=False, only=None):
+        # macOS open returns before MarginNote finishes indexing. Only an exact
+        # filename match containing the unique Reader id can resolve this later.
+        if not self.dry:
+            for row in self.db.execute("SELECT * FROM docs WHERE opened=1 AND book IS NULL").fetchall():
+                if only and row["reader"] != only:
+                    continue
+                try:
+                    if not auto_link(self.db, self.mn, row):
+                        self.counts["pending"] += 1
+                except Problem as exc:
+                    self.counts["errors"] += 1
+                    print(row["reader"], exc, file=sys.stderr)
+                    if isinstance(exc, RemoteError) and exc.code in (401, 403, 429):
+                        return dict(self.counts)
+        docs = self.db.execute("SELECT * FROM docs WHERE book IS NOT NULL").fetchall()
+        for doc in docs:
+            if only and doc["reader"] != only:
+                continue
+            self.counts["documents"] += 1
+            try:
+                self.document(doc, retry)
+            except Problem as e:
+                self.counts["errors"] += 1
+                print(doc["reader"], e, file=sys.stderr)
+                if isinstance(e, RemoteError) and e.code in (401, 403, 429):
+                    break
+        if only and not self.counts["documents"]:
+            raise Problem("No linked document with this Reader id")
+        return dict(self.counts)
