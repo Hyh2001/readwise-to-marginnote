@@ -126,7 +126,8 @@ class Flow(unittest.TestCase):
         self.html, self.truncated, self.indexed = HTML, False, True
         self.excerpts = [{"noteid": "n1", "cardNoteId": "c1",
                           "text": "A diﬃcult passage about manipu-\nlation."}]
-        self.card = {"found": True, "hashtags": ["#control", "control", "论文"],
+        self.card = {"texts": [{"noteid": "n1", "excerpt": True, "text": self.excerpts[0]["text"]}],
+                     "found": True, "hashtags": ["#control", "control", "论文"],
                      "comments": [{"text": COMMENT}, {"text": "second"}, {"text": ""}]}
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -182,6 +183,43 @@ class Flow(unittest.TestCase):
         self.assertEqual(sum(m == "PATCH" for m, *_ in self.calls), 2)
         self.assertIn("synced 2", self.cmd("status"))
 
+    def test_full_passage_survives_preview(self):
+        self.prepare()
+        passage = ("The passage has a distinctive beginning followed by a second clause "
+                   "explaining why the final words of this long highlight matter.")
+        self.html = f"<p>{passage}</p>"
+        self.excerpts[0]["text"] = passage[:80]
+        self.card["texts"][0]["text"] = passage
+        self.cmd("sync")
+        self.assertEqual(self.highlights["h0"]["content"], passage)
+        self.cmd("sync")
+        self.assertEqual(sum(path.endswith("/save/") for _, path, *_ in self.calls), 1)
+
+    def test_shared_card_with_identical_previews(self):
+        self.prepare()
+        prefix = "Shared introduction " * 4
+        passages = [prefix + "first ending.", prefix + "second ending."]
+        self.html = "".join(f"<p>{text}</p>" for text in passages)
+        self.excerpts = [{"noteid": n, "cardNoteId": "c1", "text": prefix} for n in ("n1", "n2")]
+        self.card["texts"] = [
+            {"noteid": "n2", "excerpt": True, "text": passages[1]},
+            {"noteid": "n1", "excerpt": True, "text": passages[0]},
+        ]
+        self.cmd("sync")
+        self.assertEqual([h["content"] for h in self.highlights.values()], passages)
+
+    def test_missing_or_partial_text_retries_without_sending_preview(self):
+        self.prepare()
+        full = self.card["texts"][0]
+        for parts in ([], [dict(full, noteid="other")], [dict(full, excerpt=False)],
+                      [dict(full, textTruncated=True)], [full, full]):
+            with self.subTest(parts=parts):
+                self.card["texts"] = parts
+                self.assertIn("text_unavailable", self.cmd("sync", code=1))
+                self.assertFalse(self.highlights)
+        self.card["texts"] = [full]
+        self.assertIn('"synced": 1', self.cmd("sync"))
+
     def test_repeat_edit_and_delete(self):
         self.prepare()
         self.cmd("sync")
@@ -236,6 +274,7 @@ class Flow(unittest.TestCase):
     def test_nontext_and_binary(self):
         self.prepare()
         self.excerpts.extend([{"text": ""}, {"text": None}])
+        self.card["texts"] = []
         self.card["parts"] = [{"kind": "excerpt_image", "excerpt": True}]
         self.assertIn("skipped_media", self.cmd("sync"))
         self.assertFalse(self.highlights)
@@ -255,7 +294,7 @@ class Flow(unittest.TestCase):
 
     def test_ambiguous_queue(self):
         self.prepare()
-        self.excerpts[0]["text"] = "Again."
+        self.excerpts[0]["text"] = self.card["texts"][0]["text"] = "Again."
         self.cmd("sync")
         self.assertIn("unmatched", self.cmd("status"))
         self.html = "Again."
@@ -384,5 +423,6 @@ class Flow(unittest.TestCase):
         self.cmd("sync")
         self.html += "<p>Fresh text!</p>"
         self.excerpts.append({"noteid": "n2", "text": "Fresh text!"})
+        self.card["texts"] = [{"noteid": "n2", "excerpt": True, "text": "Fresh text!"}]
         self.assertIn('"synced": 1', self.cmd("sync"))
         self.assertEqual(len(self.highlights), 2)

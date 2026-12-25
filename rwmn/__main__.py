@@ -158,7 +158,7 @@ def run(args, db):
     elif args.cmd == "sync":
         stats = Sync(db, reader, mn, args.dry_run).run(args.retry, args.id)
         print(json.dumps(stats, sort_keys=True))
-        if any(stats.get(k) for k in ("errors", "truncated", "card_unavailable")):
+        if any(stats.get(k) for k in ("errors", "truncated", "card_unavailable", "text_unavailable")):
             print("Incomplete sync", json.dumps(stats), file=sys.stderr)
             return 1
     return 0

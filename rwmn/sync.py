@@ -139,6 +139,17 @@ def binary_only(card):
     return media and not any(t.get("excerpt") and t.get("text") for t in card.get("texts", []))
 
 
+def excerpt_text(card, note):
+    # The document list contains only a preview. A merged card can hold
+    # several excerpts and comments, so match the original note ID exactly.
+    matches = [part for part in card.get("texts", [])
+               if part.get("excerpt") and part.get("noteid") == note]
+    if len(matches) != 1 or matches[0].get("textTruncated"):
+        return None
+    text = matches[0].get("text")
+    return text if isinstance(text, str) and text.strip() else None
+
+
 class Sync:
     def __init__(self, db, reader, mn, dry=False):
         self.db, self.reader, self.mn, self.dry = db, reader, mn, dry
@@ -208,10 +219,10 @@ class Sync:
             note = identifier(item.get("noteid"))
             if note in known and not (retry and known[note]["stage"] in ("unmatched", "rejected")):
                 continue
-            fresh[note] = (identifier(item.get("cardNoteId") or note), item["text"])
+            fresh[note] = identifier(item.get("cardNoteId") or note)
         if not fresh:
             return
-        cards = {c["noteid"]: c for c in self.mn.cards(cid for cid, _ in fresh.values())}
+        cards = {c["noteid"]: c for c in self.mn.cards(fresh.values())}
         parent = self.reader.get(rid, withHtmlContent="true")
         if parent.get("category") != Path(doc["filename"]).suffix[1:]:
             raise Problem("Reader format changed")
@@ -219,7 +230,7 @@ class Sync:
         if not isinstance(html, str) or not html.strip():
             raise Problem("Reader text unavailable. No highlights sent")
         index = PassageIndex(html)
-        for note, (cid, text) in fresh.items():
+        for note, cid in fresh.items():
             key = (rid, note)
             if cid not in cards:
                 self.counts["card_unavailable"] += 1
@@ -227,6 +238,10 @@ class Sync:
             card = cards[cid]
             if binary_only(card):
                 self.counts["skipped_media"] += 1
+                continue
+            text = excerpt_text(card, note)
+            if text is None:
+                self.counts["text_unavailable"] += 1
                 continue
             passage = index.match(text)
             if passage is None:
