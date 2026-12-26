@@ -60,7 +60,7 @@ class FakeAPI(BaseHTTPRequestHandler):
         if auth != expected:
             return self.respond({}, 401)
         if route in state.failure:
-            return self.respond({"error": "not logged"}, state.failure[route])
+            return self.respond(state.error_body, state.failure[route])
         if route == "/api/v3/list/":
             rid = q.get("id")
             if rid in state.highlights:
@@ -122,6 +122,7 @@ class Flow(unittest.TestCase):
     def setUp(self):
         self.server.state = self
         self.calls, self.highlights, self.failure = [], {}, {}
+        self.error_body = {"error": "not logged"}
         self.files = {"pdf": PDF, "epub": epub()}
         self.html, self.truncated, self.indexed = HTML, False, True
         self.excerpts = [{"noteid": "n1", "cardNoteId": "c1",
@@ -410,6 +411,133 @@ class Flow(unittest.TestCase):
         self.assertIn("truncated", result)
         self.assertIn("card_unavailable", result)
         self.assertFalse(self.highlights)
+
+    def mark_deleted(self, book="mn-pdf"):
+        self.failure[f"/bridge/v1/documents/{book}/excerpts"] = 404
+        self.error_body = {"error": {"code": "DOCUMENT_NOT_FOUND"}}
+        self.indexed = False
+
+    def test_missing_is_previewed_then_paused_and_other_docs_continue(self):
+        self.cmd("import", "--tag", "study")
+        self.mark_deleted()
+        self.assertIn('"missing": 1', self.cmd("sync", "--dry-run"))
+        self.assertNotIn("pdf missing", self.cmd("status"))
+        self.assertIn('"missing": 1', self.cmd("sync"))
+        self.assertIn("pdf missing", self.cmd("status"))
+        self.assertEqual([h["parent_id"] for h in self.highlights.values()], ["epub"])
+        self.calls.clear()
+        self.assertIn('"missing": 1', self.cmd("sync", "--id", "pdf"))
+        self.assertFalse(self.calls)
+        self.cmd("import", "--tag", "study")
+        self.assertEqual(len(self.opened), 2)
+
+    def test_transient_errors_and_empty_excerpts_never_pause(self):
+        self.prepare()
+        for code, reason in [(404, "ROUTE_NOT_FOUND"), (503, "DOCUMENT_NOT_FOUND"),
+                             (401, "UNAUTHORIZED"), (404, None)]:
+            self.failure["/bridge/v1/documents/mn-pdf/excerpts"] = code
+            self.error_body = {"error": {"code": reason}} if reason else b"not JSON"
+            self.cmd("sync", code=1)
+            self.assertNotIn("pdf missing", self.cmd("status"))
+        self.failure.clear()
+        self.excerpts.clear()
+        self.cmd("sync")
+        self.assertNotIn("pdf missing", self.cmd("status"))
+
+    def test_reimport_after_delete_preserves_history_with_new_ids(self):
+        self.prepare()
+        self.cmd("sync")
+        self.mark_deleted()
+        self.cmd("sync")
+        self.assertIn("pending", self.cmd("reimport", "--id", "pdf"))
+        self.assertEqual(self.opened, [self.opened[0]] * 2)
+        self.assertEqual(sum(p.startswith("/source/") for _, p, *_ in self.calls), 1)
+        self.cmd("link", "pdf", "new-book")
+        self.excerpts[0]["noteid"] = self.card["texts"][0]["noteid"] = "new-note"
+        self.cmd("sync")
+        self.assertEqual(sum(p.endswith("/save/") for _, p, *_ in self.calls), 1)
+        self.assertIn("synced 1", self.cmd("status"))
+        self.assertIn("existing 1", self.cmd("status"))
+        self.assertIn("pdf new-book", self.cmd("status"))
+
+    def test_reimport_checks_for_restored_book_and_never_opens_active_copy(self):
+        self.prepare()
+        self.cmd("reimport", "--id", "pdf")
+        self.mark_deleted()
+        self.cmd("sync")
+        self.failure.clear()
+        self.cmd("reimport", "--id", "pdf")
+        self.assertIn("pdf mn-pdf", self.cmd("status"))
+        self.assertEqual(len(self.opened), 1)
+        self.cmd("reimport", "--id", "unknown", code=1)
+
+    def test_reimport_before_sync_redownloads_missing_cache_and_relinks(self):
+        self.cmd("import", "--id", "epub")
+        self.opened[0].unlink()
+        self.mark_deleted("mn-epub")
+        self.assertIn("pending", self.cmd("reimport", "--id", "epub"))
+        self.assertEqual(self.opened[1].read_bytes(), self.files["epub"])
+        self.failure.clear()
+        self.indexed = True
+        self.assertIn('"synced": 1', self.cmd("sync"))
+        self.assertIn("epub mn-epub", self.cmd("status"))
+
+    def test_reimport_handles_stale_search_during_indexing(self):
+        self.prepare()
+        self.mark_deleted()
+        self.indexed = True
+        self.assertIn("pending", self.cmd("reimport", "--id", "pdf"))
+        self.assertIn('"pending": 1', self.cmd("sync"))
+        self.failure.clear()
+        self.assertIn('"synced": 1', self.cmd("sync"))
+        self.assertEqual(len(self.opened), 2)
+
+    def test_reimport_existing_replacement_or_ambiguous_matches(self):
+        self.prepare()
+        self.mark_deleted()
+        matches = [{"title": self.opened[0].stem, "bookmd5": bid} for bid in ("a", "b")]
+        with patch.object(api.MarginNote, "search", return_value=matches):
+            self.cmd("reimport", "--id", "pdf", code=1)
+            self.assertIn("pdf missing", self.cmd("status"))
+            matches.pop()
+            self.cmd("reimport", "--id", "pdf")
+        self.assertIn("pdf a ", self.cmd("status"))
+        self.assertEqual(len(self.opened), 1)
+
+    def test_invalid_replacement_never_opens_or_unpauses(self):
+        self.prepare()
+        self.mark_deleted()
+        self.opened[0].write_bytes(b"bad cache")
+        self.files["pdf"] = b"bad replacement"
+        self.cmd("reimport", "--id", "pdf", code=1)
+        self.assertEqual(self.opened[0].read_bytes(), b"bad cache")
+        self.assertEqual(len(self.opened), 1)
+        self.assertIn("pdf missing", self.cmd("status"))
+
+    def test_failed_reimport_stays_paused(self):
+        self.prepare()
+        self.mark_deleted()
+        self.cmd("sync")
+        with patch.object(sync, "open_document", side_effect=OSError):
+            self.cmd("reimport", "--id", "pdf", code=1)
+        self.assertIn("pdf missing", self.cmd("status"))
+        self.calls.clear()
+        self.cmd("sync")
+        self.assertFalse(self.calls)
+
+    def test_pause_before_metadata_retry_then_resume(self):
+        self.prepare()
+        self.failure["/api/v3/update/h0/"] = 503
+        self.cmd("sync", code=1)
+        self.failure.clear()
+        self.mark_deleted()
+        self.cmd("sync")
+        self.assertFalse(self.highlights["h0"]["notes"])
+        self.assertIn("metadata 1", self.cmd("status"))
+        self.failure.clear()
+        self.cmd("reimport", "--id", "pdf")
+        self.cmd("sync")
+        self.assertIn(COMMENT, self.highlights["h0"]["notes"])
 
     def test_delayed_index_recheck(self):
         self.indexed = False

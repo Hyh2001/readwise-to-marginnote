@@ -11,7 +11,7 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
-from .api import Problem, RemoteError, download, identifier, objects
+from .api import DocumentNotFound, Problem, RemoteError, download, identifier, objects
 from .matching import PassageIndex
 
 
@@ -33,6 +33,10 @@ def database(home):
             remote TEXT NOT NULL, PRIMARY KEY(reader, digest)
         );
     """)
+    # Upgrade existing databases in place, preserving links and queued metadata.
+    if "missing" not in {row["name"] for row in db.execute("PRAGMA table_info(docs)")}:
+        with db:
+            db.execute("ALTER TABLE docs ADD COLUMN missing INTEGER NOT NULL DEFAULT 0")
     return db
 
 
@@ -60,65 +64,109 @@ def open_document(path):
 
 def register(db, mn, reader_id, book):
     identifier(book)
-    row = db.execute("SELECT book FROM docs WHERE reader=?", (reader_id,)).fetchone()
-    if row is None or row["book"] not in (None, book):
-        raise Problem("Only a pending import can be linked")
+    row = db.execute("SELECT book,missing FROM docs WHERE reader=?", (reader_id,)).fetchone()
+    if row is None or (not row["missing"] and row["book"] not in (None, book)):
+        raise Problem("Only pending or missing documents can be linked")
     mn.excerpts(book)  # Verify the book is reachable before enabling background sync.
     with db:
         try:
-            db.execute("UPDATE docs SET book=? WHERE reader=?", (book, reader_id))
+            db.execute("UPDATE docs SET book=?, missing=0 WHERE reader=?", (book, reader_id))
         except sqlite3.IntegrityError:
             raise Problem("This MarginNote book is already linked") from None
 
 
-def auto_link(db, mn, doc):
+def auto_link(db, mn, doc, *, before_reimport=False):
     stem = Path(doc["filename"]).stem
     hits = mn.search(doc["reader"])
     matches = {identifier(hit.get("bookmd5")) for hit in hits
                if hit.get("title") in (stem, doc["filename"])}
+    if before_reimport:
+        # The search index can still contain the confirmed missing book.
+        matches.discard(doc["book"])
+        if len(matches) > 1:
+            raise Problem("Multiple matching documents. Use search and link to select one")
     if len(matches) == 1:
         register(db, mn, doc["reader"], matches.pop())
         return True
     return False
 
 
-def import_one(db, folder, reader, mn, rid, reopen=False):
-    rid = identifier(rid)
-    doc = db.execute("SELECT * FROM docs WHERE reader=?", (rid,)).fetchone()
-    if doc and doc["book"]:
-        return "already linked"
-    if not doc:
-        item = reader.get(rid, withRawSourceUrl="true")
-        kind = item.get("category")
-        if kind not in {"pdf", "epub"}:
-            raise Problem("Only PDFs and EPUBs can be imported")
+def stage_file(folder, reader, rid, filename=None):
+    item = reader.get(rid, withRawSourceUrl="true")
+    kind = item.get("category")
+    if kind not in {"pdf", "epub"}:
+        raise Problem("Only PDFs and EPUBs can be imported")
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if filename is None:
         title = re.sub(r"[^\w .-]", "_", item.get("title") or "Reader")[:55].strip(". ")
         while len(title.encode()) > 80:
             title = title[:-1]
         filename = f"{title or 'Reader'} - {rid}.{kind}"
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = folder / filename
-        if path.exists():
+        if (folder / filename).exists():
             raise Problem("Untracked local file already exists")
-        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
-            tmp = Path(stream.name)
-        try:
-            with tmp.open("wb") as stream:
-                download(item.get("raw_source_url"), stream)
-            if not valid_file(tmp, kind):
-                raise Problem("Invalid or incomplete document")
-            os.replace(tmp, path)
-            with db:
-                db.execute("INSERT INTO docs(reader,filename) VALUES(?,?)", (rid, filename))
-        finally:
-            tmp.unlink(missing_ok=True)
+    elif Path(filename).suffix != "." + kind:
+        raise Problem("Reader format changed")
+    with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        with tmp.open("wb") as stream:
+            download(item.get("raw_source_url"), stream)
+        if not valid_file(tmp, kind):
+            raise Problem("Invalid or incomplete document")
+        os.replace(tmp, folder / filename)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return filename
+
+
+def mark_missing(db, rid):
+    with db:
+        db.execute("UPDATE docs SET missing=1 WHERE reader=?", (rid,))
+
+
+def import_one(db, folder, reader, mn, rid, reopen=False, reimport=False):
+    rid = identifier(rid)
+    doc = db.execute("SELECT * FROM docs WHERE reader=?", (rid,)).fetchone()
+    if reimport:
+        if not doc:
+            raise Problem("Unknown document. Use import for a new Reader ID")
+        if doc["book"]:
+            # The user may have restored the original since the last sync.
+            try:
+                mn.excerpts(doc["book"])
+            except DocumentNotFound:
+                mark_missing(db, rid)
+            else:
+                with db:
+                    db.execute("UPDATE docs SET missing=0 WHERE reader=?", (rid,))
+                return "linked" if doc["missing"] else "already linked"
+        if auto_link(db, mn, doc, before_reimport=True):
+            return "linked"
+        reopen = True
+    elif doc and doc["missing"]:
+        return "missing (use reimport --id " + rid + ")"
+    elif doc and doc["book"]:
+        return "already linked"
+
+    if not doc:
+        filename = stage_file(folder, reader, rid)
+        with db:
+            db.execute("INSERT INTO docs(reader,filename) VALUES(?,?)", (rid, filename))
         doc = db.execute("SELECT * FROM docs WHERE reader=?", (rid,)).fetchone()
     if not doc["opened"] or reopen:
-        open_document(folder / doc["filename"])
+        path = folder / doc["filename"]
+        if reimport and (not path.is_file() or not valid_file(path, path.suffix[1:])):
+            stage_file(folder, reader, rid, doc["filename"])
+        open_document(path)
+        # Only a successful open can move a missing book back to pending.
         with db:
-            db.execute("UPDATE docs SET opened=1 WHERE reader=?", (rid,))
-    if auto_link(db, mn, doc):
-        return "linked"
+            db.execute("UPDATE docs SET opened=1, book=NULL, missing=0 WHERE reader=?", (rid,))
+    try:
+        if auto_link(db, mn, doc):
+            return "linked"
+    except DocumentNotFound:
+        # A stale search hit is not proof that a pending import has failed.
+        pass
     return "pending confirmation or indexing (retry import, or use search and link)"
 
 
@@ -244,6 +292,17 @@ class Sync:
 
     def document(self, doc, retry):
         rid = doc["reader"]
+        if doc["missing"]:
+            self.counts["missing"] += 1
+            return
+        # Check existence before retrying any queued Reader writes.
+        try:
+            excerpts, truncated = self.mn.excerpts(doc["book"])
+        except DocumentNotFound:
+            if not self.dry:
+                mark_missing(self.db, rid)
+            self.counts["missing"] += 1
+            return
         known = {row["note"]: row for row in self.db.execute(
             "SELECT * FROM highlights WHERE reader=?", (rid,))}
         for row in known.values():
@@ -252,7 +311,6 @@ class Sync:
                     self.counts["metadata_pending"] += 1
                 else:
                     self.metadata((rid, row["note"]), row["remote"], json.loads(row["payload"]))
-        excerpts, truncated = self.mn.excerpts(doc["book"])
         if truncated:
             self.counts["truncated"] += 1
         fresh = {}
@@ -308,6 +366,8 @@ class Sync:
                 try:
                     if not auto_link(self.db, self.mn, row):
                         self.counts["pending"] += 1
+                except DocumentNotFound:
+                    self.counts["pending"] += 1
                 except Problem as exc:
                     self.counts["errors"] += 1
                     print(row["reader"], exc, file=sys.stderr)

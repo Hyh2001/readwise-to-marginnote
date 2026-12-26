@@ -18,6 +18,10 @@ class RemoteError(Problem):
         super().__init__(f"{service} HTTP {code}")
 
 
+class DocumentNotFound(RemoteError):
+    """Confirmed by the MarginNote bridge, not inferred from HTTP status alone."""
+
+
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,160}", value):
         raise Problem("Missing or invalid identifier")
@@ -55,7 +59,15 @@ def request(service, url, auth, *, query=None, body=None, method=None):
             result = json.load(res)
             status = res.status
     except HTTPError as e:
-        e.close()
+        with e:
+            if service == "MarginNote" and e.code == 404:
+                try:
+                    body = json.loads(e.read(16384))
+                except (ValueError, OSError, HTTPException):
+                    body = None
+                error = body.get("error") if isinstance(body, dict) else None
+                if isinstance(error, dict) and error.get("code") == "DOCUMENT_NOT_FOUND":
+                    raise DocumentNotFound(service, e.code) from None
         raise RemoteError(service, e.code) from None
     except (OSError, HTTPException, ValueError, UnicodeError):
         raise Problem(f"{service} unavailable or invalid response") from None

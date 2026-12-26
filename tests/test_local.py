@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import plistlib
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -42,6 +43,22 @@ class Local(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
+
+    def test_missing_flag_migrates_existing_database_once(self):
+        old = sqlite3.connect(self.home / "sync.sqlite3")
+        old.executescript("""
+            CREATE TABLE docs(reader TEXT PRIMARY KEY, filename TEXT NOT NULL UNIQUE,
+                              book TEXT UNIQUE, opened INTEGER DEFAULT 0);
+            INSERT INTO docs VALUES('r', 'a.pdf', 'old-book', 1);
+        """)
+        old.close()
+        for _ in range(2):
+            db = cli.database(self.home)
+            try:
+                row = db.execute("SELECT reader, book, opened, missing FROM docs").fetchone()
+                self.assertEqual(tuple(row), ("r", "old-book", 1, 0))
+            finally:
+                db.close()
 
     def test_private_config_and_credentials(self):
         with patch.object(cli, "HOME", self.home), patch.dict(os.environ, {}, clear=True), \

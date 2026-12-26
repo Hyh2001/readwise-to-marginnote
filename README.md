@@ -45,6 +45,20 @@ rwmn link READER_ID BOOKMD5
 
 The second argument is the opaque MarginNote book ID from search. Do not compute it from the file. Linking enables processing of every available excerpt for that book, including existing excerpts and those in other study sets. There is no background download of newly tagged Reader documents.
 
+## Restore a document removed from MarginNote
+
+When MarginNote returns HTTP 404 with `DOCUMENT_NOT_FOUND` for a linked book's excerpts, the next normal sync marks it `missing`. Later syncs skip that document, including queued metadata, and continue with the other books. A dry run reports the missing book without changing its status. Empty excerpt lists, generic 404s and network failures do not mark a book missing. Removing a book from a study set alone may leave it available in the library.
+
+Reader documents and highlights, local files and sync history are retained. A regular import, even by tag, skips missing books. To restore one explicitly, use the Reader ID shown by status.
+
+```sh
+rwmn status
+rwmn reimport --id READER_ID
+rwmn sync --dry-run --id READER_ID
+```
+
+Reimport checks the original link and searches for an exact filename match first. If needed it opens the cached original, downloading a validated replacement from Reader if the file is absent or invalid. Accept any import dialog. While indexing is pending, use `rwmn import --id READER_ID` to check again without reopening. For a renamed or ambiguous copy, verify the edition and use `rwmn link READER_ID BOOKMD5` to resume. Reimport restores the source file only. It cannot recover unsynced MarginNote annotations or copy Reader highlights back into MarginNote.
+
 ## Test one document, then enable automatic sync
 
 Choose a distinctive sentence and add a comment and tag in MarginNote before the first run.
@@ -74,6 +88,7 @@ Enabling runs a connectivity check and loads `~/Library/LaunchAgents/local.rwmn.
 
 | Status | Meaning and action |
 | --- | --- |
+| missing | Sync is paused. Use `rwmn reimport --id READER_ID` to restore this document. |
 | pending | Finish import or link the document manually. |
 | synced / existing | Completed, already present in Reader, or linked to another copy of the same passage. |
 | metadata | Initial comment/tag delivery is unfinished. Retry sync. |

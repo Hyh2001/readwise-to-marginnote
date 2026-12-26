@@ -89,6 +89,8 @@ def parser():
     group.add_argument("--id", action="append")
     group.add_argument("--tag")
     transfer.add_argument("--reopen", action="store_true")
+    restore = sub.add_parser("reimport", help="restore a missing document or reopen a pending import")
+    restore.add_argument("--id", required=True)
     sync = sub.add_parser("sync")
     sync.add_argument("--dry-run", action="store_true")
     sync.add_argument("--retry", action="store_true", help="also retry unmatched/rejected passages")
@@ -110,7 +112,8 @@ def run(args, db):
         return 0
     if args.cmd == "status":
         for row in db.execute("SELECT * FROM docs"):
-            print(row["reader"], row["book"] or "pending", row["filename"])
+            state = "missing" if row["missing"] else row["book"] or "pending"
+            print(row["reader"], state, row["filename"])
         for row in db.execute("SELECT stage, count(*) FROM highlights GROUP BY stage"):
             print(*row)
         for row in db.execute("""SELECT reader,note,stage FROM highlights
@@ -142,6 +145,9 @@ def run(args, db):
     elif args.cmd == "link":
         register(db, mn, identifier(args.reader_id), args.book_id)
         print("linked", args.reader_id)
+    elif args.cmd == "reimport":
+        state = import_one(db, HOME / "files", reader, mn, args.id, reimport=True)
+        print(args.id, state)
     elif args.cmd == "import":
         ids = args.id or [row["id"] for row in reader.selected(args.tag)]
         errors = 0
