@@ -66,15 +66,16 @@ Enabling runs a connectivity check and loads `~/Library/LaunchAgents/local.rwmn.
 ## What gets sent
 
 1. Only registered Reader PDFs and EPUBs participate. Each MarginNote document excerpt ID is tracked separately from its mind-map card ID.
-   Full text comes from the matching excerpt on the card. The document list preview is never submitted.
+   Full text comes from the paginated excerpt list or the matching entry on the card. The document list preview is never submitted.
 2. The matcher reads Reader HTML, ignores markup, normalizes spacing, common ligatures and line-end hyphenation, then requires a unique passage. It submits Reader's original text. Missing or repeated passages stay local. PDF coordinates are unavailable through this method. [Reader distinguishes PDF text and original views](https://docs.readwise.io/reader/docs/faqs/pdfs).
-3. The first Reader request contains only the parent ID and text. HTTP 200 means an existing highlight and leaves it untouched. For HTTP 201, the tool stores the new ID, checks its parent and current metadata, and attaches the initial comments and tags only if both fields are empty. Multiple text comments are separated by blank lines. Subsequent edits, removals, images, handwriting and equation screenshots are outside scope. Selectable equation characters may be treated as ordinary text.
-4. Finished rows are never replayed. The local queue retries temporary failures during the next scheduled run. A metadata retry rechecks Reader before writing. There is no atomic compare-and-set in Reader, so avoid concurrently editing a newly created highlight during its first sync. If a create response is lost, a later duplicate is preserved and its comments may need manual recovery.
+3. If several excerpt IDs match the same unique passage in one document, the tool sends it once and combines distinct initial comments and tags. It removes a standalone hashtag comment only when it matches a tag. Inline hashtags stay in the note. A local digest of the matched passage identifies later copies in that document.
+4. The first Reader request contains only the parent ID and text. HTTP 200 means an existing highlight and leaves it untouched. For HTTP 201, the tool stores the new ID, checks its parent and current metadata, and attaches the initial comments and tags only if both fields are empty. Multiple text comments are separated by blank lines. Subsequent edits, removals, images, handwriting and equation screenshots are outside scope. Selectable equation characters may be treated as ordinary text.
+5. Finished rows are never replayed. The local queue retries temporary failures during the next scheduled run. A metadata retry rechecks Reader before writing. There is no atomic compare-and-set in Reader, so avoid concurrently editing a newly created highlight during its first sync. If a create response is lost, a later duplicate is preserved and its comments may need manual recovery.
 
 | Status | Meaning and action |
 | --- | --- |
 | pending | Finish import or link the document manually. |
-| synced / existing | Completed or already present in Reader. |
+| synced / existing | Completed, already present in Reader, or linked to another copy of the same passage. |
 | metadata | Initial comment/tag delivery is unfinished. Retry sync. |
 | protected | Reader already had metadata during a delivery attempt. Verify the result in Reader. |
 | unmatched / rejected | Local match failed or Reader returned HTTP 400. Inspect the excerpt, then run `rwmn sync --retry --id READER_ID`. |

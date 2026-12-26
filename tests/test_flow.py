@@ -220,6 +220,79 @@ class Flow(unittest.TestCase):
         self.card["texts"] = [full]
         self.assertIn('"synced": 1', self.cmd("sync"))
 
+    def add_copy(self, note="n2"):
+        self.excerpts.append(dict(self.excerpts[0], noteid=note))
+        self.card["texts"].append(dict(self.card["texts"][0], noteid=note, text=TEXT))
+
+    def test_duplicate_passage_across_ids_and_runs(self):
+        self.prepare()
+        self.add_copy()
+        self.assertIn('"would_submit": 1', self.cmd("sync", "--dry-run"))
+        self.assertFalse(self.highlights)
+        self.assertIn('"synced": 1', self.cmd("sync"))
+        self.add_copy("n3")
+        self.assertNotIn("would_submit", self.cmd("sync", "--dry-run"))
+        self.cmd("sync")
+        self.assertIn("existing 2", self.cmd("status"))
+        self.assertEqual(sum(path.endswith("/save/") for _, path, *_ in self.calls), 1)
+        self.assertEqual(sum(m == "PATCH" for m, *_ in self.calls), 1)
+
+    def test_duplicate_passage_metadata_retry(self):
+        self.prepare()
+        self.add_copy()
+        self.failure["/api/v3/update/h0/"] = 503
+        self.cmd("sync", code=1)
+        self.failure.clear()
+        self.cmd("sync")
+        self.assertEqual(self.highlights["h0"]["notes"], COMMENT + "\n\nsecond")
+        self.assertEqual(sum(path.endswith("/save/") for _, path, *_ in self.calls), 1)
+
+    def test_duplicate_passage_rejected_then_retried_once(self):
+        self.prepare()
+        self.add_copy()
+        self.failure["/api/v3/save/"] = 400
+        self.cmd("sync")
+        self.assertIn("rejected 2", self.cmd("status"))
+        self.failure.clear()
+        self.cmd("sync", "--retry")
+        self.assertEqual(sum(path.endswith("/save/") for _, path, *_ in self.calls), 2)
+        self.assertIn("existing 1", self.cmd("status"))
+
+    def test_inline_excerpt_survives_different_host_id(self):
+        self.prepare()
+        self.excerpts[0]["texts"] = self.card["texts"]
+        self.card["texts"] = [dict(self.card["texts"][0], noteid="other")]
+        self.cmd("sync")
+        self.assertEqual(self.highlights["h0"]["content"], TEXT)
+        self.assertTrue(any(q.get("pagination") == "1" and q.get("fields") == "texts"
+                            for _, path, q, *_ in self.calls if path.endswith("/excerpts")))
+
+    def test_only_standalone_known_hashtags_are_removed(self):
+        self.prepare()
+        keep = ["see #control", "#other", "control", "#control plus text", "#control\nbody"]
+        self.card["comments"] = [{"text": t} for t in [" #control ", *keep, "#论文"]]
+        self.cmd("sync")
+        self.assertEqual(self.highlights["h0"]["notes"], "\n\n".join(keep))
+        self.assertEqual(self.highlights["h0"]["tags"], ["control", "论文"])
+
+    def test_tag_only_comment_omits_notes(self):
+        self.prepare()
+        self.card["comments"] = [{"text": "#control"}]
+        self.cmd("sync")
+        self.assertEqual([body for method, _, _, body, _ in self.calls if method == "PATCH"],
+                         [{"tags": ["control", "论文"]}])
+
+    def test_duplicate_cards_combine_distinct_annotations(self):
+        self.prepare()
+        self.add_copy()
+        self.excerpts[1]["cardNoteId"] = "c2"
+        other = dict(self.card, noteid="c2", hashtags=["#more"],
+                     comments=[{"text": COMMENT}, {"text": "#more"}, {"text": "extra"}])
+        with patch.object(api.MarginNote, "cards", return_value=[dict(self.card, noteid="c1"), other]):
+            self.cmd("sync")
+        self.assertEqual(self.highlights["h0"]["notes"], COMMENT + "\n\nsecond\n\nextra")
+        self.assertEqual(self.highlights["h0"]["tags"], ["control", "论文", "more"])
+
     def test_repeat_edit_and_delete(self):
         self.prepare()
         self.cmd("sync")

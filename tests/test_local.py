@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from rwmn import __main__ as cli
-from rwmn.api import Problem, Reader, download, identifier, loopback
+from rwmn.api import MarginNote, Problem, Reader, download, identifier, loopback
 from rwmn.matching import PassageIndex
 from rwmn.sync import open_document
 
@@ -114,6 +114,22 @@ class Local(unittest.TestCase):
         with patch.object(reader, "call", return_value=(200, {"nextPageCursor": "x", "results": []})):
             with self.assertRaises(Problem):
                 list(reader.list())
+
+    def test_excerpt_pages(self):
+        mn = MarginNote("http://localhost:8000", "test")
+        pages = [{"bookmd5": "book", "items": [{"noteid": "a"}], "nextCursor": "1", "truncated": True},
+                 {"bookmd5": "book", "items": [{"noteid": "b"}], "nextCursor": None}]
+        with patch.object(mn, "call", side_effect=pages) as call:
+            rows, truncated = mn.excerpts("book")
+            self.assertEqual([item["noteid"] for item in rows], ["a", "b"])
+            self.assertFalse(truncated)
+            self.assertEqual(call.call_args.kwargs["query"]["cursor"], 1)
+
+    def test_stalled_excerpt_cursor(self):
+        mn = MarginNote("http://localhost:8000", "test")
+        page = {"bookmd5": "book", "items": [], "nextCursor": 1}
+        with patch.object(mn, "call", return_value=page), self.assertRaises(Problem):
+            mn.excerpts("book")
 
     def test_throttle(self):
         reader = Reader("test")

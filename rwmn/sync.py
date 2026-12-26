@@ -1,4 +1,5 @@
 """Append-only document registration and highlight delivery."""
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,10 @@ def database(home):
         CREATE TABLE IF NOT EXISTS highlights(
             reader TEXT REFERENCES docs(reader), note TEXT, stage TEXT NOT NULL,
             remote TEXT, payload TEXT, PRIMARY KEY(reader, note)
+        );
+        CREATE TABLE IF NOT EXISTS passages(
+            reader TEXT REFERENCES docs(reader), digest BLOB NOT NULL,
+            remote TEXT NOT NULL, PRIMARY KEY(reader, digest)
         );
     """)
     return db
@@ -117,19 +122,29 @@ def import_one(db, folder, reader, mn, rid, reopen=False):
     return "pending confirmation or indexing (retry import, or use search and link)"
 
 
-def fields_for(card):
-    comments = [item["text"].strip() for item in objects(card, "comments")
-                if isinstance(item.get("text"), str) and item["text"].strip()
-                and item.get("type") not in {"practice", "image", "ink", "handwriting"}]
-    hashtags = card.get("hashtags")
-    if not isinstance(hashtags, list) or not all(isinstance(tag, str) for tag in hashtags):
-        raise Problem("Missing MarginNote hashtags")
-    tags = list(dict.fromkeys(tag.strip().lstrip("#") for tag in hashtags))
+def fields_for(card, *copies):
+    comments, tags = {}, {}
+    for source in (card, *copies):
+        hashtags = source.get("hashtags")
+        if not isinstance(hashtags, list) or not all(isinstance(tag, str) for tag in hashtags):
+            raise Problem("Missing MarginNote hashtags")
+        for tag in hashtags:
+            tag = tag.strip().lstrip("#")
+            if tag:
+                tags[tag] = None
+        for item in objects(source, "comments"):
+            text = item.get("text")
+            if (isinstance(text, str) and text.strip()
+                    and item.get("type") not in {"practice", "image", "ink", "handwriting"}):
+                comments[text.strip()] = None
+    # MarginNote may also represent a tag as a standalone TextNote.
+    for tag in tags:
+        comments.pop("#" + tag, None)
     fields = {}
     if comments:
         fields["notes"] = "\n\n".join(comments)
-    if any(tags):
-        fields["tags"] = list(filter(None, tags))
+    if tags:
+        fields["tags"] = list(tags)
     return fields
 
 
@@ -177,26 +192,54 @@ class Sync:
         self.record(key, "synced", remote)
         self.counts["synced"] += 1
 
-    def send(self, key, passage, fields):
+    def send(self, rid, passage, sources):
+        # Uniqueness is established by PassageIndex before grouping. Never
+        # deduplicate on the document preview or across Reader documents.
+        digest = hashlib.sha256(passage.encode()).digest()
+        prior = self.db.execute("SELECT remote FROM passages WHERE reader=? AND digest=?",
+                                (rid, digest)).fetchone()
+        fields = fields_for(*sources.values()) if not prior else {}
         if self.dry:
-            self.counts["would_submit"] += 1
+            if not prior:
+                self.counts["would_submit"] += 1
             return
-        try:
-            created, remote = self.reader.create(key[0], passage)
-        except RemoteError as exc:
-            if exc.code != 400:
-                raise
-            self.record(key, "rejected")
-            self.counts["rejected"] += 1
-            return
-        if not created:
-            self.record(key, "existing", remote)
-            self.counts["existing"] += 1
-        elif fields:
-            self.record(key, "metadata", remote, json.dumps(fields))
-            self.metadata(key, remote, fields)
+        if prior:
+            remote = prior["remote"]
+            created = False
         else:
-            self.record(key, "synced", remote)
+            try:
+                created, remote = self.reader.create(rid, passage)
+            except RemoteError as exc:
+                if exc.code != 400:
+                    raise
+                with self.db:
+                    self.db.executemany(
+                        "INSERT OR REPLACE INTO highlights(reader,note,stage) VALUES(?,?,'rejected')",
+                        ((rid, note) for note in sources))
+                self.counts["rejected"] += len(sources)
+                return
+
+        # Save every source ID before the optional PATCH so a failure
+        # leaves exactly one metadata retry with the original merged fields.
+        primary = next(iter(sources)) if created else None
+        aliases = [n for n in sources if n != primary]
+        with self.db:
+            if not prior:
+                self.db.execute("INSERT INTO passages(reader,digest,remote) VALUES(?,?,?)",
+                                (rid, digest, remote))
+            if created:
+                stage = "metadata" if fields else "synced"
+                self.db.execute("""INSERT OR REPLACE INTO highlights
+                    (reader,note,stage,remote,payload) VALUES(?,?,?,?,?)""",
+                    (rid, primary, stage, remote, json.dumps(fields) if fields else None))
+            self.db.executemany(
+                "INSERT OR REPLACE INTO highlights(reader,note,stage,remote) VALUES(?,?,'existing',?)",
+                ((rid, note, remote) for note in aliases))
+        if aliases:
+            self.counts["existing"] += len(aliases)
+        if created and fields:
+            self.metadata((rid, primary), remote, fields)
+        elif created:
             self.counts["synced"] += 1
 
     def document(self, doc, retry):
@@ -219,10 +262,11 @@ class Sync:
             note = identifier(item.get("noteid"))
             if note in known and not (retry and known[note]["stage"] in ("unmatched", "rejected")):
                 continue
-            fresh[note] = identifier(item.get("cardNoteId") or note)
+            fresh[note] = item
         if not fresh:
             return
-        cards = {c["noteid"]: c for c in self.mn.cards(fresh.values())}
+        hosts = {n: identifier(item.get("cardNoteId") or n) for n, item in fresh.items()}
+        cards = {c["noteid"]: c for c in self.mn.cards(hosts.values())}
         parent = self.reader.get(rid, withHtmlContent="true")
         if parent.get("category") != Path(doc["filename"]).suffix[1:]:
             raise Problem("Reader format changed")
@@ -230,16 +274,17 @@ class Sync:
         if not isinstance(html, str) or not html.strip():
             raise Problem("Reader text unavailable. No highlights sent")
         index = PassageIndex(html)
-        for note, cid in fresh.items():
+        groups = {}
+        for note, cid in hosts.items():
             key = (rid, note)
             if cid not in cards:
                 self.counts["card_unavailable"] += 1
                 continue
             card = cards[cid]
-            if binary_only(card):
+            text = excerpt_text(fresh[note], note) or excerpt_text(card, note)
+            if text is None and binary_only(card):
                 self.counts["skipped_media"] += 1
                 continue
-            text = excerpt_text(card, note)
             if text is None:
                 self.counts["text_unavailable"] += 1
                 continue
@@ -249,7 +294,9 @@ class Sync:
                     self.record(key, "unmatched")
                 self.counts["unmatched"] += 1
                 continue
-            self.send(key, passage, fields_for(card))
+            groups.setdefault(passage, {})[note] = card
+        for passage, sources in groups.items():
+            self.send(rid, passage, sources)
 
     def run(self, retry=False, only=None):
         # macOS open returns before MarginNote finishes indexing. Only an exact

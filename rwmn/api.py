@@ -162,10 +162,21 @@ class MarginNote:
         return objects(data, "documents")
 
     def excerpts(self, book):
-        data = self.call(f"/documents/{identifier(book)}/excerpts")
-        if data.get("bookmd5") != book:
-            raise Problem("Unexpected MarginNote document")
-        return objects(data, "items"), bool(data.get("truncated"))
+        path = f"/documents/{identifier(book)}/excerpts"
+        query = {"pagination": 1, "fields": "texts", "textLimit": 16000}
+        rows = []
+        while True:
+            data = self.call(path, query=query)
+            if data.get("bookmd5") != book:
+                raise Problem("Unexpected MarginNote document")
+            rows.extend(objects(data, "items"))
+            cursor = data.get("nextCursor")
+            if cursor is None:
+                return rows, bool(data.get("truncated") or data.get("countsComplete") is False)
+            # MarginNote cursors are increasing decimal offsets.
+            if not re.fullmatch(r"[0-9]{1,10}", str(cursor)) or int(cursor) <= query.get("cursor", 0):
+                raise Problem("Invalid MarginNote pagination")
+            query["cursor"] = int(cursor)
 
     def cards(self, ids):
         unique = list(dict.fromkeys(ids))
